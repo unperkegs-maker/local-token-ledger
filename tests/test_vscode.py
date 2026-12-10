@@ -1,0 +1,129 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from token_ledger import vscode
+from token_ledger.core import Stats
+from token_ledger.reconcile import select_rows
+
+
+class VSCodeChatTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "User"
+        self.stats = Stats()
+
+    def journal(self, storage, session, entries, *, uri=None, filename=None):
+        folder = self.root / "workspaceStorage" / storage
+        chat = folder / "chatSessions"
+        chat.mkdir(parents=True, exist_ok=True)
+        if uri is not None:
+            (folder / "workspace.json").write_text(json.dumps({"folder": uri}), encoding="utf-8")
+        path = chat / (filename or f"{session}.jsonl")
+        items = [{"kind": 0, "v": {"sessionId": session, "requests": []}}, *entries]
+        path.write_text("".join(json.dumps(i) + "\n" for i in items), encoding="utf-8")
+        return path
+
+    def test_journal_keeps_only_usage_and_applies_splices_and_deletes(self):
+        request = {"requestId": "r", "timestamp": 1735689600000, "result": {"metadata": {
+            "resolvedModel": "M", "toolCallRounds": [{"arguments": "PRIVATE ARGUMENTS"}]}},
+            "message": {"text": "PRIVATE QUESTION"}, "response": ["PRIVATE ANSWER"]}
+        entries = [
+            {"kind": 2, "k": ["requests"], "v": [request, {"requestId": "removed", "promptTokens": 91}]},
+            {"kind": 1, "k": ["requests", 0, "result", "metadata", "promptTokens"], "v": 10},
+            {"kind": 1, "k": ["requests", 0, "result", "metadata", "cachedTokens"], "v": 0},
+            {"kind": 1, "k": ["requests", 0, "result", "metadata", "outputTokens"], "v": 3},
+            {"kind": 3, "k": ["requests", 0, "result", "metadata", "outputTokens"]},
+            {"kind": 2, "k": ["requests"], "i": 1},
+            {"kind": 1, "k": ["requests", 0, "message", "text"], "v": "PRIVATE PATCH"},
+        ]
+        path = self.journal("storage1", "s", entries, uri="file:///one/repo")
+        self.assertNotIn("PRIVATE", repr(vscode._session(path, self.stats)))
+        row, = vscode.parse(path, self.stats)
+        self.assertEqual((row.kind, row.model, row.input_tokens, row.cache_read_tokens), ("call", "M", 10, 0))
+        self.assertIsNone(row.output_tokens)
+        self.assertIsNone(row.cache_write_tokens)
+        self.assertTrue(row.timestamp.startswith("2025-01-01"))
+        self.assertEqual(row.workspace, "file:///one/repo")
+
+    def test_model_totals_and_json_journal_mirrors(self):
+        request = {"requestId": "r", "promptTokens": 1000, "completionTokens": 17, "modelTotals": [
+            {"model": "A", "inputTokens": 20, "cachedTokens": 8, "outputTokens": 12},
+            {"model": "B", "outputTokens": 5}]}
+        path = self.journal("storageA", "s", [{"kind": 2, "v": [request]}])
+        path.with_suffix(".json").write_text(json.dumps({"sessionId": "s", "requests": [
+            {"requestId": "r", "promptTokens": 900, "completionTokens": 10}]}), encoding="utf-8")
+        rows = list(vscode.parse(self.root, self.stats))
+        self.assertEqual([(r.kind, r.model, r.input_tokens, r.output_tokens) for r in rows],
+                         [("request_total", "A", 20, 12), ("request_total", "B", None, 5)])
+        self.assertEqual(rows[0].cache_read_tokens, 8)
+        self.assertIsNone(rows[1].cache_read_tokens)
+        self.assertTrue(rows[0].workspace.startswith("vscode-storage:"))
+        self.assertEqual(rows, list(vscode.parse_many([path.with_suffix(".json"), path], self.stats)))
+
+    def test_legacy_json_preserves_disjoint_turn_and_last_call_counters(self):
+        request = {"requestId": "r", "modelId": "copilot/auto", "promptTokens": 48, "completionTokens": 8,
+                   "result": {"metadata": {"promptTokens": 48, "outputTokens": 2}}}
+        chat = self.root / "globalStorage" / "emptyWindowChatSessions"
+        chat.mkdir(parents=True)
+        path = chat / "s.json"
+        path.write_text(json.dumps({"requests": [request], "creationDate": 1735689600000}), encoding="utf-8")
+        rollup, call = vscode.parse(self.root, self.stats)
+        self.assertEqual((rollup.kind, rollup.input_tokens, rollup.output_tokens), ("request_total", None, 8))
+        self.assertEqual((call.kind, call.input_tokens, call.output_tokens), ("call", 48, None))
+        self.assertIsNone(call.model)
+        self.assertIsNone(rollup.workspace)
+        self.assertIsNone(call.timestamp)
+
+    def test_equal_workspace_basenames_and_missing_measurements(self):
+        request = {"requestId": "same", "promptTokens": "50", "completionTokens": None,
+                   "message": "private", "result": {"metadata": {"outputTokens": -1}}}
+        for directory in ["first", "second"]:
+            self.journal(directory, directory, [{"kind": 2, "v": [request]}], uri=f"file:///{directory}/repo")
+        rows = list(vscode.parse(self.root, self.stats))
+        self.assertEqual({r.workspace for r in rows}, {"file:///first/repo", "file:///second/repo"})
+        self.assertTrue(all(r.input_tokens is None and r.output_tokens is None for r in rows))
+        self.assertNotIn("private", repr(rows))
+
+    def test_user_and_narrower_storage_roots(self):
+        first = self.journal("first", "s1", [{"kind": 2, "v": [{"requestId": "r", "promptTokens": 1}]}])
+        self.journal("second", "s2", [{"kind": 2, "v": [{"requestId": "r", "promptTokens": 2}]}])
+        scopes = ((self.root, [1, 2]), (self.root / "workspaceStorage", [1, 2]),
+                  (first.parent.parent, [1]), (first.parent, [1]), (first, [1]))
+        for scope, measurements in scopes:
+            with self.subTest(scope=scope):
+                self.assertEqual([r.input_tokens for r in vscode.parse(scope, self.stats)], measurements)
+
+    def test_no_session_id_reused_in_another_directory(self):
+        roots = []
+        for directory in ("a/repo", "b/repo"):
+            folder = self.root / directory
+            folder.mkdir(parents=True)
+            path = folder / "session.json"
+            path.write_text(json.dumps({"requests": [{"requestId": "r", "promptTokens": 1}]}), encoding="utf-8")
+            roots.append(path)
+        rows = list(vscode.parse_many(roots, self.stats))
+        self.assertEqual(len({r.session for r in rows}), 2)
+
+    def test_opaque_workspace_scoped_to_storage_path(self):
+        roots = []
+        base = self.root
+        for profile in ("one", "two"):
+            self.root = base / profile / "User"
+            roots.append(self.journal("same-hash", profile, [{"kind": 2, "v": [{"requestId": "r", "promptTokens": 2}]}]))
+        workspaces = {r.workspace for r in vscode.parse_many(roots, self.stats)}
+        self.assertEqual(len(workspaces), 2)
+        self.assertTrue(all(value.startswith("vscode-storage:") for value in workspaces))
+
+    def test_equal_rank_mirrors_with_conflicting_values(self):
+        paths = []
+        for folder, reported in [("first", 15), ("second", 28)]:
+            paths.append(self.journal(folder, "same-session", [
+                {"kind": 2, "v": [{"requestId": "r", "promptTokens": reported}]}
+            ]))
+        row, = select_rows(vscode.parse_many(paths, self.stats), "auto", self.stats)
+        self.assertIsNone(row.input_tokens)
+        self.assertIsNone(row.workspace)
+        self.assertEqual(self.stats.conflicting_records, 1)
