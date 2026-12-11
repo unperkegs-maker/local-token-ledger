@@ -26,6 +26,15 @@ class Row:
     cache_read_tokens: int | None = None
     cache_write_tokens: int | None = None
     input_basis: str = "unknown"
+    # Copilot identity and coverage metadata. None of these identifiers or
+    # local journal paths are written to the CSV.
+    call_ids: tuple[tuple[str, str], ...] = ()
+    reported_message_model: bool = False
+    journal_session: str = ""
+    origin: str = ""
+    position: int | None = None
+    watermarks: tuple[tuple[str, int], ...] = ()
+    aggregation_status: str = "counted"
 
 
 @dataclass
@@ -33,6 +42,8 @@ class Stats:
     skipped: int = 0
     busy_databases: int = 0
     conflicting_records: int = 0
+    unresolved_details: int = 0
+    partial_totals: int = 0
 
 
 def count(value):

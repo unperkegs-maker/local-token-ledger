@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -97,6 +98,19 @@ def create_logs(inputs):
     (storage / "workspace.json").write_text('{"folder":"file:///work/editor"}', encoding="utf-8")
 
 
+def start_session(session):
+    return {"type": "session.start", "timestamp": STAMP, "data": {
+        "sessionId": session, "context": {"cwd": f"/work/{session}"}, "selectedModel": "model-a",
+    }}
+
+
+def receipt(usage, *, timestamp=STAMP, spelling="session.usage_record"):
+    return {"type": spelling, "timestamp": timestamp, "data": {
+        "usage": {"model": "model-a", **usage},
+        "message": SECRETS[0], "content": SECRETS[1], "arguments": {"path": SECRETS[2]},
+    }}
+
+
 def snapshot(root):
     return {
         path.relative_to(root): (hashlib.sha256(path.read_bytes()).digest(), path.stat().st_mtime_ns)
@@ -105,47 +119,51 @@ def snapshot(root):
 
 
 class OfflineExportTest(unittest.TestCase):
+    def export(self, root, inputs, args):
+        before = snapshot(inputs)
+        guard_dir = root / "guard"
+        home = root / "home"
+        guard_dir.mkdir(exist_ok=True)
+        home.mkdir(exist_ok=True)
+        (guard_dir / "sitecustomize.py").write_text(GUARD, encoding="utf-8")
+        starts = guard_dir / "starts"
+        attempts = guard_dir / "attempts"
+        starts.unlink(missing_ok=True)
+        env = {
+            **os.environ, "HOME": str(home), "USERPROFILE": str(home),
+            "PYTHONPATH": os.pathsep.join(map(str, [guard_dir, PROJECT])),
+            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", "PYTHONIOENCODING": "utf-8",
+            "GUARD_STARTS": str(starts), "GUARD_EVENTS": str(attempts),
+        }
+        output = root / "export.csv"
+        proc = subprocess.run(
+            [sys.executable, "-m", "token_ledger", *args, "-o", str(output)],
+            cwd=root, env=env, capture_output=True, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors="replace"))
+        data = output.read_bytes()
+        for secret in SECRETS:
+            self.assertNotIn(secret.encode(), data + proc.stdout + proc.stderr)
+        self.assertEqual(starts.read_text().splitlines(), ["started"])
+        self.assertFalse(attempts.exists(), "The CLI attempted networking or a child process")
+        self.assertEqual(before, snapshot(inputs))
+        self.assertFalse(any(path.is_file() for path in home.rglob("*")))
+        with output.open(newline="", encoding="utf-8-sig") as stream:
+            rows = list(csv.DictReader(stream))
+        return rows, proc.stdout.decode(), proc.stderr.decode()
+
     def test_cli_reads_all_four_sources_offline(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             inputs = root / "logs"
             create_logs(inputs)
-            before = snapshot(inputs)
-            guard_dir = root / "guard"
-            guard_dir.mkdir()
-            (guard_dir / "sitecustomize.py").write_text(GUARD, encoding="utf-8")
-            home = root / "home"
-            home.mkdir()
-            starts = guard_dir / "starts"
-            attempts = guard_dir / "attempts"
-            env = {
-                **os.environ, "HOME": str(home), "USERPROFILE": str(home),
-                "PYTHONPATH": os.pathsep.join(map(str, [guard_dir, PROJECT])),
-                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1",
-                "GUARD_STARTS": str(starts), "GUARD_EVENTS": str(attempts),
-            }
-            args = [sys.executable, "-m", "token_ledger"]
+            args = []
             for source in ("codex", "claude-code", "copilot-cli", "vscode-copilot"):
                 args.extend([f"--{source}", str(inputs / source)])
-
-            results = []
-            for index in range(2):
-                output = root / f"export-{index}.csv"
-                proc = subprocess.run([*args, "-o", str(output)], env=env, cwd=root,
-                                      capture_output=True, timeout=30)
-                self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors="replace"))
-                data = output.read_bytes()
-                for secret in SECRETS:
-                    self.assertNotIn(secret.encode(), data + proc.stdout + proc.stderr)
-                results.append(data)
-
-            self.assertEqual(starts.read_text().splitlines(), ["started", "started"])
-            self.assertFalse(attempts.exists(), "The CLI attempted networking or a child process")
-            self.assertEqual(results[0], results[1])
-            self.assertEqual(before, snapshot(inputs))
-            self.assertFalse(any(path.is_file() for path in home.rglob("*")))
-            with output.open(newline="", encoding="utf-8-sig") as stream:
-                rows = list(csv.DictReader(stream))
+            rows, _, _ = self.export(root, inputs, args)
+            data = (root / "export.csv").read_bytes()
+            self.export(root, inputs, args)
+            self.assertEqual(data, (root / "export.csv").read_bytes())
             self.assertEqual(len(rows), 5)
             claude = {r["workspace"]: r for r in rows if r["source"] == "claude-code"}
             self.assertEqual(set(claude), {"/work/alpha/repo", "/work/beta/repo"})
@@ -163,6 +181,98 @@ class OfflineExportTest(unittest.TestCase):
                     )), expected)
             self.assertEqual(others["copilot-cli"]["record_kind"], "session_total")
             self.assertEqual(others["codex"]["record_kind"], "call")
+
+    def test_receipts_replay_anonymous_calls_and_distinct_api_ids(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            inputs = root / "logs"
+            original = {"apiCallId": "api-a", "inputTokens": 13, "outputTokens": 4,
+                        "cacheReadTokens": 0, "accounting": {
+                            "sourceSessionId": "simple", "sequence": 1, "usageId": "receipt-a",
+                        }}
+            anonymous = receipt({"inputTokens": 6, "outputTokens": 1}, spelling="session.usage-record")
+            jsonl(inputs / "simple/events.jsonl", [
+                start_session("simple"), receipt(original), receipt(original),
+                anonymous, anonymous,
+            ])
+            jsonl(inputs / "distinct/events.jsonl", [
+                start_session("distinct"),
+                receipt({"apiCallId": "api-a", "outputTokens": 3}),
+                {"type": "assistant.message", "timestamp": STAMP, "data": {
+                    "apiCallId": "api-b", "model": "model-a", "outputTokens": 7,
+                    "content": SECRETS[1],
+                }},
+            ])
+            rows, _, err = self.export(root, inputs, ["--copilot-cli", str(inputs)])
+            self.assertNotIn("部分集計", err)
+            self.assertTrue(all(r["aggregation_status"] == "counted" for r in rows))
+            self.assertTrue(all(r["record_kind"] == "call" for r in rows))
+            simple = [r for r in rows if r["workspace"] == "/work/simple"]
+            self.assertCountEqual(
+                [(r["input_tokens"], r["output_tokens"], r["cache_read_tokens"]) for r in simple],
+                [("13", "4", "0"), ("6", "1", ""), ("6", "1", "")],
+            )
+            self.assertCountEqual([r["output_tokens"] for r in rows if r["workspace"] == "/work/distinct"],
+                                  ["3", "7"])
+
+    def test_shutdown_and_later_calls_have_disjoint_coverage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            inputs = root / "logs"
+            jsonl(inputs / "resume/events.jsonl", [
+                start_session("resume"),
+                receipt({"apiCallId": "before", "inputTokens": 10, "outputTokens": 2}),
+                {"type": "session.shutdown", "timestamp": "2026-10-01T01:01:00Z", "data": {
+                    "modelMetrics": {"model-a": {"usage": {
+                        "inputTokens": 10, "outputTokens": 2, "cacheReadTokens": 9,
+                    }}},
+                }},
+                {"type": "session.resume", "timestamp": "2026-10-01T02:00:00Z", "data": {}},
+                receipt({"apiCallId": "after", "inputTokens": 20, "outputTokens": 5},
+                        timestamp="2026-10-01T02:01:00Z"),
+            ])
+            rows, _, err = self.export(root, inputs, ["--copilot-cli", str(inputs)])
+            self.assertNotIn("部分集計", err)
+            self.assertCountEqual([
+                (r["record_kind"], r["input_tokens"], r["output_tokens"], r["cache_read_tokens"])
+                for r in rows if r["aggregation_status"] == "counted"
+            ], [("call", "10", "2", ""), ("call", "20", "5", ""),
+                ("session_total", "", "", "9")])
+
+    def test_ambiguous_alternative_is_visible_but_excluded_from_subtotal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            inputs = root / "logs"
+            jsonl(inputs / "session-state/ambiguous/events.jsonl", [
+                start_session("ambiguous"),
+                receipt({"apiCallId": "api-a", "inputTokens": 101, "outputTokens": 8}),
+            ])
+            db = sqlite3.connect(inputs / "session-store.db")
+            try:
+                with db:
+                    db.execute("""CREATE TABLE assistant_usage_events (
+                        id TEXT, session_id TEXT, model TEXT, created_at TEXT,
+                        input_tokens INTEGER, output_tokens INTEGER, private_text TEXT)""")
+                    # This DB's local row ID has no relationship to the journal's apiCallId.
+                    db.executemany("INSERT INTO assistant_usage_events VALUES (?, ?, ?, ?, ?, ?, ?)", [
+                        ("db-row-1", "ambiguous", "model-a", STAMP, 700, 8, SECRETS[1]),
+                        ("db-row-2", "ambiguous", "model-b", STAMP, None, 3, SECRETS[1]),
+                    ])
+            finally:
+                db.close()
+            for view in ("auto", "details"):
+                with self.subTest(view=view):
+                    rows, stdout, stderr = self.export(
+                        root, inputs, ["--copilot-cli", str(inputs), "--view", view])
+                    self.assertIn("部分集計", stderr)
+                    self.assertCountEqual(
+                        [(r["model"], r["input_tokens"], r["output_tokens"], r["aggregation_status"])
+                         for r in rows],
+                        [("model-a", "101", "8", "counted"), ("model-a", "700", "8", "unresolved"),
+                         ("model-b", "", "3", "counted")],
+                    )
+                    self.assertIn("入力 101", stdout)
+                    self.assertNotIn("入力 801", stdout)
 
 
 if __name__ == "__main__":

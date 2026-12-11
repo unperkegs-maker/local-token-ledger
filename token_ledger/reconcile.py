@@ -3,6 +3,8 @@ from collections import defaultdict
 from dataclasses import replace
 from typing import Iterable
 
+from .copilot_details import reconcile_details
+from .copilot_totals import latest_session_totals, with_session_totals
 from .core import METRICS, Row, Stats, utc_time
 
 
@@ -33,20 +35,6 @@ def _merge(copies, stats):
     # A replay can carry another session ID. Select a reproducible owner.
     first = min(copies, key=lambda row: (row.timestamp is None, row.timestamp or "", row.session))
     return replace(first, **merged, timestamp=min(times, default=None), input_basis=basis or "unknown")
-
-
-def _family(row):
-    return row.key.split(":", 1)[0]
-
-
-def _copilot_details(details):
-    # The request, span, and DB row IDs belong to different namespaces. Without
-    # a shared request ID we can reconcile these stores only at session scope.
-    for family in ("store", "otel", "message", "chat"):
-        candidate = [row for row in details if _family(row) == family]
-        if any(_measured(row) for row in candidate):
-            return candidate
-    return [row for row in details if _family(row) == _family(details[0])]
 
 
 def _project_metrics(rows, fields):
@@ -103,8 +91,7 @@ def _auto_scope(details, totals):
 
 
 def _auto_rows(details, totals):
-    # Copilot shutdown rows are per-model. A shutdown for A cannot displace
-    # independent detail for B. With anonymous rows the overlap is ambiguous.
+    # Compare named buckets independently when every observation has a model.
     if totals and all(row.model for row in [*details, *totals]):
         by_model = defaultdict(list)
         for row in [*details, *totals]:
@@ -119,34 +106,49 @@ def _auto_rows(details, totals):
 
 def select_rows(rows: Iterable[Row], view: str, stats: Stats) -> list[Row]:
     copies = defaultdict(list)
+    sessions = defaultdict(list)
+    copilot_totals = []
+    copilot_calls = []
+    journal_links = set()
     editor_sessions = set()
     for row in rows:
         row = replace(row, timestamp=utc_time(row.timestamp))
-        # Claude message/request IDs are provider-global. A resumed or forked
-        # transcript may contain the original message under a new session ID.
-        session = None if row.source == "claude-code" else row.session
-        namespace = "copilot" if row.source in COPILOT else row.source
         if row.source == "vscode-copilot":
-            editor_sessions.add(session)
-        copies[(namespace, session, row.kind, row.key)].append(row)
+            editor_sessions.add(row.session)
+        if row.source in COPILOT:
+            if row.journal_session and row.journal_session != row.session:
+                journal_links.add((row.journal_session, row.session))
+            if row.kind == "session_total":
+                copilot_totals.append(row)
+            elif view != "sessions":
+                copilot_calls.append(row)
+            continue
+        # Claude message/request IDs can recur under a new session ID.
+        session = None if row.source == "claude-code" else row.session
+        copies[(row.source, session, row.kind, row.key)].append(row)
 
-    sessions = defaultdict(list)
-    for (namespace, _, _, _), group in copies.items():
+    for group in copies.values():
         row = _merge(group, stats)
-        if namespace == "copilot" and row.session in editor_sessions:
-            row = replace(row, source="vscode-copilot")
-        sessions[(namespace, row.session)].append(row)
+        sessions[(row.source, row.session)].append(row)
 
     selected = []
-    for (namespace, _), records in sessions.items():
+    for records in sessions.values():
         details = [r for r in records if r.kind != "session_total"]
         totals = [r for r in records if r.kind == "session_total"]
-        if namespace == "copilot":
-            details = _copilot_details(details)
         if view == "auto":
             selected.extend(_auto_rows(details, totals))
         elif view == "sessions":
             selected.extend(totals)
         else:
             selected.extend(details)
+    copilot_totals = [replace(r, source="vscode-copilot") if r.session in editor_sessions else r
+                      for r in copilot_totals]
+    attributed = [replace(r, source="vscode-copilot") if r.session in editor_sessions else r for r in copilot_calls]
+    copilot_calls = list(reconcile_details(attributed, stats))
+    if view == "auto":
+        selected.extend(with_session_totals(copilot_calls, copilot_totals, stats, journal_links))
+    elif view == "sessions":
+        selected.extend(latest_session_totals(copilot_totals, stats, journal_links))
+    else:
+        selected.extend(copilot_calls)
     return sorted(selected, key=lambda r: (r.timestamp is None, r.timestamp or "", r.source, r.session, r.kind, r.key))

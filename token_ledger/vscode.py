@@ -52,11 +52,14 @@ _USAGE = {k: count for k in (*_INPUT, *_OUTPUT, *_READ, *_WRITE)}
 _META = {**_USAGE, "model": _text, "resolvedModel": _text}
 _TOTAL = {"model": _text, "inputTokens": count, "outputTokens": count,
           "cachedTokens": count, "cacheWriteTokens": count}
+_CALL_IDS = {"serviceRequestId": "service_request", "providerCallId": "provider_call",
+             "apiCallId": "api_call"}
 _REQUEST = {
     "requestId": _text, "timestamp": _timestamp, "modelId": _text,
     "promptTokens": count, "completionTokens": count, "lastCallCompletionTokens": count,
     "outputTokens": count, "modelTotals": [_TOTAL],
-    "latestModelCall": {"cacheWriteTokens": count, "outputTokens": count},
+    "latestModelCall": {"cacheWriteTokens": count, "outputTokens": count,
+                        **dict.fromkeys(_CALL_IDS, _text)},
     "result": {**_META, "metadata": _META, "usage": _USAGE},
 }
 _SESSION = {"sessionId": _text, "requests": [_REQUEST]}
@@ -168,16 +171,16 @@ def _measured_totals(totals):
     return any(total.get(field) is not None for total in totals for field in _TOTAL if field != "model")
 
 
-def _rows(request, session, index, workspace):
-    request_id = request.get("requestId")
-    key = "chat:" + (json.dumps(request_id, ensure_ascii=False) if request_id else str(index))
+def _rows(request, session, request_id, workspace, origin):
+    key = "chat:" + json.dumps(request_id, ensure_ascii=False)
     result = request.get("result", {})
     meta = result.get("metadata", {})
     usage = result.get("usage", {})
     model = _first((meta, result), ("resolvedModel", "model")) or request.get("modelId")
     if model in ("auto", "copilot/auto", "copilot-auto"):
         model = None
-    header = Row("vscode-copilot", session, key, timestamp=request.get("timestamp"), workspace=workspace)
+    header = Row("vscode-copilot", session, key, timestamp=request.get("timestamp"),
+                 workspace=workspace, origin=origin)
     totals = request.get("modelTotals", [])
     if _measured_totals(totals):
         for i, total in enumerate(totals):
@@ -194,16 +197,28 @@ def _rows(request, session, index, workspace):
     if turn_output is not None:
         yield replace(header, kind="request_total", key=key + ":output", output_tokens=turn_output)
     owners = (meta, result, usage)
-    call_output = _first((request.get("latestModelCall", {}),), ("outputTokens",))
-    if call_output is None:
-        call_output = _first((request,), ("lastCallCompletionTokens", "outputTokens"))
+    diagnostic = request.get("latestModelCall", {})
+    diagnostic_measured = any(diagnostic.get(k) is not None for k in ("outputTokens", "cacheWriteTokens"))
+    parent_measured = (_first((request,), ("promptTokens", "completionTokens", "lastCallCompletionTokens", "outputTokens"))
+                       is not None or _first(owners, _USAGE) is not None)
+    # Agent host can publish a subagent's latestModelCall alongside a parent
+    # request's unchanged usage. Only the diagnostic's own counters have its
+    # invocation identity. Turn totals never carry per-invocation aliases.
+    if diagnostic_measured and not parent_measured:
+        aliases = tuple((kind, diagnostic[k]) for k, kind in _CALL_IDS.items() if diagnostic.get(k))
+        yield replace(header, key=key + ":diagnostic", output_tokens=diagnostic.get("outputTokens"),
+                      cache_write_tokens=diagnostic.get("cacheWriteTokens"), call_ids=aliases)
+        return
+    call_output = _first((request,), ("lastCallCompletionTokens", "outputTokens"))
     if call_output is None:
         call_output = _first(owners, _OUTPUT)
+    if call_output is None:
+        call_output = diagnostic.get("outputTokens")
     call = replace(header, key=key + ":latest", model=model,
                    input_tokens=_first((request, *owners), _INPUT),
                    output_tokens=call_output if turn_output is None else None,
                    cache_read_tokens=_first(owners, _READ),
-                   cache_write_tokens=_first((request.get("latestModelCall", {}), *owners), _WRITE))
+                   cache_write_tokens=_first((*owners, diagnostic), _WRITE))
     if turn_output is None or any(v is not None for v in (call.input_tokens, call.cache_read_tokens, call.cache_write_tokens)):
         yield call
 
@@ -224,18 +239,29 @@ def parse_many(roots, stats: Stats) -> Iterator[Row]:
     from . import vscode_otel
 
     # A session can be retained as legacy JSON and a newer mutation journal.
-    # Pick one representation per request before expanding it into model rows.
+    # Reconcile their request snapshots separately from identified invocations.
     roots = tuple(roots)
     requests = {}
+    diagnostic_requests = set()
     for path in sorted({path for root in roots for path in _chat_files(root)}):
         state = _session(path, stats)
         session = _session_id(state, path)
         workspace = _workspace(path, stats)
+        origin = str(path.resolve())
         for index, request in enumerate(state.get("requests", [])):
             if not request:
                 continue
-            key = (session, request.get("requestId") or index)
-            rows = list(_rows(request, session, index, workspace))
+            request_id = request.get("requestId") or (origin, index)
+            key = (session, request_id)
+            rows = list(_rows(request, session, request_id, workspace, origin))
+            if len(rows) == 1 and rows[0].call_ids:
+                # The latest invocation can change between snapshots of one
+                # UI request. Typed IDs, not the request ID, reconcile copies.
+                row = rows[0]
+                diagnostic_requests.add(key)
+                identity = json.dumps([origin, index, row.call_ids], ensure_ascii=False)
+                yield replace(row, key="chat:diagnostic:" + identity)
+                continue
             measured = any(getattr(row, field) is not None for row in rows for field in METRICS)
             model_totals = _measured_totals(request.get("modelTotals", []))
             has_turn_output = request.get("completionTokens") is not None
@@ -245,10 +271,17 @@ def parse_many(roots, stats: Stats) -> Iterator[Row]:
             elif rank == requests[key][0]:
                 requests[key][1].append(rows)
     for (session, request_id), (_, copies) in requests.items():
+        if (session, request_id) in diagnostic_requests:
+            # A receipt joined later can supply any of the missing counters.
+            # Preserve the other snapshot without adding it to those calls.
+            for rows in copies:
+                for row in rows:
+                    yield replace(row, aggregation_status="unresolved")
+            continue
         shapes = {tuple(sorted((row.kind, row.key) for row in rows)) for rows in copies}
         if len(shapes) > 1:
-            # Equally authoritative versions disagree about which models
-            # contributed. Counting the union would inflate the request.
+            # Equally authoritative versions disagree about the model groups.
+            # Counting their union would inflate the request.
             stats.conflicting_records += 1
             key = "chat:" + json.dumps(request_id, ensure_ascii=False)
             yield Row("vscode-copilot", session, key, kind="request_total")

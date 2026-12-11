@@ -95,9 +95,11 @@ class CopilotCliTests(unittest.TestCase):
             shutdown({"m": {"inputTokens": 12, "outputTokens": 6}}),
         ], metadata='cwd: "/project/same"\n')
         rows = list(parse(self.root / "session-state", self.stats))
-        self.assertEqual(len(rows), 2)
-        call = next(row for row in rows if row.kind == "call")
-        self.assertEqual(call.key, "store:1")
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({row.key.partition(":")[0] for row in rows}, {"message", "store", "shutdown"})
+        call = next(row for row in rows if row.key.startswith("store:"))
+        self.assertEqual(call.origin, str(dbpath.resolve()))
+        self.assertEqual(call.call_ids, ())
         self.assertEqual(call.workspace, "/project/same")
         self.assertEqual(call.output_tokens, 6)
         self.assertEqual(call.timestamp, "2026-07-21T04:22:01Z")
@@ -106,6 +108,125 @@ class CopilotCliTests(unittest.TestCase):
         self.assertNotIn("secret text", repr(call))
         self.assertEqual(before, dbpath.read_bytes())
         self.assertEqual([f.name for f in dbpath.parent.glob("*.db-*")], [])
+
+    def test_usage_record_uses_nested_usage_event_time_and_active_leg_only(self):
+        stamp = "2026-10-02T11:00:00+09:00"
+        details = {"model": "reported", "inputTokens": 100, "outputTokens": 8,
+                   "cacheReadTokens": 0, "cacheWriteTokens": 15, "serviceRequestId": "service",
+                   "providerCallId": "provider", "apiCallId": "response",
+                   "accounting": {"sourceSessionId": "s", "sequence": 1, "usageId": "receipt"}}
+        path = self.journal("a", [
+            event("session.start", {"sessionId": "s", "context": {"cwd": "/one/project"},
+                                    "selectedModel": "ignored"}),
+            event("session.usage_record", {"usage": details, "model": "wrong",
+                                           "content": "SECRET", "inputTokens": 999}, stamp, id="record"),
+            event("session.resume", {"context": {"cwd": "/two/project"}}),
+            event("session.usage-record", {"usage": {"outputTokens": 0}}, stamp),
+            event("session.resume", {}),
+            event("session.usage_record", {"usage": {"cacheDetailsReported": False,
+                                                     "cacheReadTokens": 0}}, stamp),
+        ], metadata="cwd: /stale/project\n")
+        first, second, third = parse(path, self.stats)
+        self.assertEqual((first.kind, first.model, first.input_tokens, first.output_tokens,
+                          first.cache_read_tokens, first.cache_write_tokens, first.input_basis),
+                         ("call", "reported", 100, 8, 0, 15, "includes_cache"))
+        self.assertEqual((first.session, first.workspace, first.timestamp), ("s", "/one/project", stamp))
+        self.assertEqual((first.origin, first.position), (str(path.resolve()), 2))
+        self.assertEqual(dict(first.call_ids), {"api_call": "response", "service_request": "service",
+                         "provider_call": "provider", "usage_id": "receipt",
+                         "accounting_sequence": json.dumps(["s", 1])})
+        self.assertNotIn("SECRET", repr(first))
+        self.assertEqual(second.workspace, "/two/project")
+        self.assertIsNone(second.model)
+        self.assertEqual(second.output_tokens, 0)
+        self.assertIsNone(second.input_tokens)
+        self.assertIsNone(third.workspace)
+        self.assertIsNone(third.cache_read_tokens)
+        self.assertNotEqual(second.key, third.key)
+
+    def test_receipts_without_ids_use_physical_record_not_time(self):
+        stamp = "2026-07-01T00:00:00Z"
+        receipt = event("session.usage_record", {"usage": {"outputTokens": 1}}, stamp)
+        paths = [self.journal(name, [receipt, receipt], metadata="cwd: /unproven/project\n")
+                 for name in ("mirror", "original")]
+        rows = [row for path in paths for row in parse(path, self.stats)]
+        self.assertEqual(len({row.key for row in rows}), 4)
+        self.assertTrue(all(row.workspace is None and not row.call_ids for row in rows))
+
+    def test_reused_api_response_id_is_not_a_receipt_primary_key(self):
+        path = self.journal("s", [
+            event("session.usage_record", {"usage": {
+                "apiCallId": "shared", "serviceRequestId": native_id, "outputTokens": n
+            }}, id=f"event-{native_id}") for n, native_id in [(1, "a"), (2, "b")]
+        ])
+        first, second = parse(path, self.stats)
+        self.assertNotEqual(first.key, second.key)
+        self.assertEqual(dict(first.call_ids)["api_call"], dict(second.call_ids)["api_call"])
+        self.assertNotEqual(dict(first.call_ids)["service_request"], dict(second.call_ids)["service_request"])
+
+    def test_snapshot_carries_physical_cutoff_and_valid_watermarks(self):
+        total = shutdown({"m": {"inputTokens": 12}})
+        total["data"]["usageAccountingWatermarks"] = {"child": 0, "s": 4, "bad": -1, "flag": True}
+        path = self.journal("s", [
+            event("session.start", {"sessionId": "parent", "context": {"cwd": "/parent/project"}}),
+            total,
+            event("session.usage_record", {"usage": {"model": "m", "outputTokens": 9,
+                  "accounting": {"sourceSessionId": "original", "sequence": 0}}}),
+        ])
+        later, snapshot = parse(path, self.stats)
+        self.assertEqual((snapshot.origin, snapshot.position), (str(path.resolve()), 2))
+        self.assertEqual(snapshot.watermarks, (("child", 0), ("s", 4)))
+        self.assertEqual((later.position, later.session, later.output_tokens), (3, "original", 9))
+        self.assertEqual(later.journal_session, "parent")
+        self.assertIn(("accounting_sequence", json.dumps(["original", 0])), later.call_ids)
+        self.assertIsNone(later.workspace)
+
+    def test_provider_snapshots_are_alternatives_to_model_metrics(self):
+        path = self.journal("s", [
+            event("session.usage_checkpoint", {"providerModelMetrics": [
+                {"modelId": "m", "metrics": {"usage": {"inputTokens": 20}}},
+                {"modelId": "duplicate", "metrics": {"usage": {"inputTokens": 10}}},
+                {"modelId": "duplicate", "metrics": {"usage": {"inputTokens": 10}}},
+            ]}),
+            event("session.shutdown", {
+                "modelMetrics": {"m": {"usage": {"inputTokens": 30}}},
+                "providerModelMetrics": [{"modelId": "m", "metrics": {"usage": {"inputTokens": 999}}}],
+            }),
+        ])
+        summary, = parse(path, self.stats)
+        self.assertEqual((summary.model, summary.input_tokens, summary.position), ("m", 30, 2))
+        self.assertEqual(self.stats.skipped, 2)
+        path = self.journal("unknown", [
+            event("session.shutdown", {"providerModelMetrics": [
+                {"modelId": None, "metrics": {"usage": {"outputTokens": 0}}},
+            ]}),
+        ])
+        summary, = parse(path, self.stats)
+        self.assertIsNone(summary.model)
+        self.assertEqual(summary.output_tokens, 0)
+        self.assertIsNone(summary.input_tokens)
+
+    def test_sqlite_row_identity_is_file_scoped_and_only_verified_aliases_are_exposed(self):
+        paths = [self.root / "first.db", self.root / "second.db"]
+        for path in paths:
+            db = sqlite3.connect(path)
+            db.executescript("""
+              CREATE TABLE assistant_usage_events (
+                  session_id TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER,
+                  api_call_id TEXT, service_request_id TEXT, provider_call_id TEXT,
+                  usage_id TEXT, interaction_id TEXT, turn_index INTEGER
+              );
+              INSERT INTO assistant_usage_events VALUES
+                  ('ses','m',NULL,0,'api','service','provider','usage','turn-not-a-call',0);
+            """)
+            db.close()
+        first, second = [next(parse(path, self.stats)) for path in paths]
+        self.assertNotEqual(first.key, second.key)
+        self.assertEqual((first.input_tokens, first.output_tokens), (None, 0))
+        self.assertEqual(dict(first.call_ids), {"api_call": "api", "service_request": "service",
+                                               "provider_call": "provider", "usage_id": "usage"})
+        self.assertEqual(first.call_ids, second.call_ids)
+        self.assertNotIn("turn-not-a-call", repr(first))
 
     def test_schema_without_any_usage_row_keeps_journal(self):
         db = sqlite3.connect(self.root / "session-store.db")

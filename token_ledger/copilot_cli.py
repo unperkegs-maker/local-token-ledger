@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
@@ -58,17 +59,89 @@ class _Session:
     session: str
     source: str
     workspace: str | None
+    # workspace.yaml belongs to the whole session. A usage receipt can only
+    # be attributed to the directory recorded for the active start/resume leg.
+    leg_workspace: str | None = None
     model: str | None = None
-    observed_workspaces: set[str] = field(default_factory=set)
+    observed_workspaces: set[str | None] = field(default_factory=set)
 
 
 def _usage(usage):
+    cache_reported = usage.get("cacheDetailsReported") is not False
     return {
         "input_tokens": count(usage.get("inputTokens")),
         "output_tokens": count(usage.get("outputTokens")),
-        "cache_read_tokens": count(usage.get("cacheReadTokens")),
-        "cache_write_tokens": count(usage.get("cacheWriteTokens")),
+        "cache_read_tokens": count(usage.get("cacheReadTokens")) if cache_reported else None,
+        "cache_write_tokens": count(usage.get("cacheWriteTokens")) if cache_reported else None,
     }
+
+
+def _call_ids(data):
+    ids = []
+    for field, namespace in (("serviceRequestId", "service_request"),
+                             ("providerCallId", "provider_call"), ("apiCallId", "api_call")):
+        if value := _text(data.get(field)):
+            ids.append((namespace, value))
+    return ids
+
+
+def _receipt(usage, event, state, origin, line):
+    accounting = usage.get("accounting")
+    accounting = accounting if isinstance(accounting, dict) else {}
+    source_session = _text(accounting.get("sourceSessionId"))
+    sequence = count(accounting.get("sequence"))
+    ids = _call_ids(usage)
+    if source_session and sequence is not None:
+        ids.append(("accounting_sequence", json.dumps([source_session, sequence])))
+    if value := _text(accounting.get("usageId")):
+        ids.append(("usage_id", value))
+    # apiCallId can be shared by several calls in a VS Code turn. A journal's
+    # physical record remains distinct until equivalent evidence can be proven.
+    event_id = _text(event.get("id"))
+    identity = ["event", event_id] if event_id else ["line", origin, line]
+    workspace = state.leg_workspace if source_session in (None, state.session) else None
+    return Row(
+        state.source, source_session or state.session, "usage:" + json.dumps(identity),
+        timestamp=_text(event.get("timestamp")), workspace=workspace,
+        model=_text(usage.get("model")), input_basis="includes_cache", **_usage(usage),
+        call_ids=tuple(ids), origin=origin, position=line,
+        journal_session=state.session if source_session and source_session != state.session else "",
+    )
+
+
+def _watermarks(data):
+    values = data.get("usageAccountingWatermarks")
+    if not isinstance(values, dict):
+        return ()
+    return tuple(sorted((sid, seq) for sid, seq in values.items()
+                        if _text(sid) and count(seq) is not None))
+
+
+def _model_metrics(data, category, stats):
+    snapshot = data if category == "session.shutdown" else data.get("accountingSnapshot")
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    if "modelMetrics" in snapshot:
+        models = snapshot["modelMetrics"]
+        return models if isinstance(models, dict) else {}
+    # Current checkpoints may carry providerModelMetrics directly or within
+    # their accounting snapshot. Each element has its own provider/model scope.
+    entries = snapshot.get("providerModelMetrics", data.get("providerModelMetrics"))
+    if not isinstance(entries, list):
+        return {}
+    by_model = defaultdict(list)
+    for entry in entries:
+        if isinstance(entry, dict):
+            by_model[_text(entry.get("modelId"))].append(entry.get("metrics"))
+    models = {}
+    for model, candidates in by_model.items():
+        if len(candidates) == 1 and (model or len(entries) == 1):
+            models[model] = candidates[0]
+        else:
+            # Old or copied reports do not always identify provider partitions.
+            # A blank model among multiple scopes is not a session-wide total.
+            stats.skipped += len(candidates)
+    return models
 
 
 def _events(path, state, stats):
@@ -77,6 +150,7 @@ def _events(path, state, stats):
     snapshots = {}
     reset_models = set()
     compacted = False
+    origin = str(path.resolve())
     for line, event in objects(path, stats):
         data = event.get("data")
         if not isinstance(data, dict) or event.get("checkpoint") is True:
@@ -87,23 +161,40 @@ def _events(path, state, stats):
             if category == "session.start":
                 state.session = _text(data.get("sessionId")) or state.session
             context = data.get("context")
-            if isinstance(context, dict):
-                state.workspace = _path(context.get("cwd")) or state.workspace
-            if state.workspace:
-                state.observed_workspaces.add(state.workspace)
+            state.leg_workspace = _path(context.get("cwd")) if isinstance(context, dict) else None
+            state.workspace = state.leg_workspace
+            state.observed_workspaces.add(state.workspace)
             if "selectedModel" in data:
                 state.model = _text(data.get("selectedModel"))
         elif category == "session.model_change":
             state.model = _text(data.get("newModel"))
+        elif category in ("session.usage_record", "session.usage-record"):
+            usage = data.get("usage")
+            if isinstance(usage, dict):
+                yield _receipt(usage, event, state, origin, line)
+            else:
+                stats.skipped += 1
         elif category == "assistant.message":
-            # A response may produce multiple message chunks with the same
-            # apiCallId. The output is the response's shared completion count.
-            identity = (_text(data.get("apiCallId")) or _text(data.get("messageId"))
-                        or _text(event.get("id")) or f"line:{line}")
+            message_id = _text(data.get("messageId"))
+            event_id = _text(event.get("id"))
+            identity = ["line", origin, line]
+            if message_id:
+                identity = ["message", message_id]
+            elif event_id:
+                identity = ["event", event_id]
+            # For chunks the SDK explicitly marks as belonging to one response,
+            # outputTokens is repeated rather than split across message chunks.
+            chunk_count = count(data.get("chunkCount"))
+            api_id = _text(data.get("apiCallId"))
+            service_id = _text(data.get("serviceRequestId"))
+            if chunk_count and chunk_count > 1 and (service_id or api_id):
+                identity = ["chunked_service", service_id] if service_id else ["chunked_api", api_id]
             model = _text(data.get("model")) or state.model
-            yield Row(state.source, state.session, f"message:{identity}",
+            yield Row(state.source, state.session, "message:" + json.dumps(identity),
                       timestamp=timestamp, workspace=state.workspace,
                       model=None if model == "auto" else model,
+                      reported_message_model=bool(_text(data.get("model"))),
+                      call_ids=tuple(_call_ids(data)), origin=origin, position=line,
                       output_tokens=count(data.get("outputTokens")))
         elif category == "session.compaction_complete" and data.get("success") is True:
             # Some CLI versions reset counters here, others keep counting.
@@ -112,15 +203,14 @@ def _events(path, state, stats):
             stats.skipped += len(snapshots)
             snapshots.clear()
         elif category in ("session.shutdown", "session.usage_checkpoint"):
-            snapshot = data if category == "session.shutdown" else data.get("accountingSnapshot")
-            metrics_map = snapshot.get("modelMetrics") if isinstance(snapshot, dict) else None
-            if not isinstance(metrics_map, dict):
+            metrics_map = _model_metrics(data, category, stats)
+            if not metrics_map:
                 continue
             if compacted:
                 stats.skipped += 1
                 continue
             for model, metrics in metrics_map.items():
-                if not _text(model) or not isinstance(metrics, dict):
+                if (model is not None and not _text(model)) or not isinstance(metrics, dict):
                     continue
                 usage = metrics.get("usage")
                 if not isinstance(usage, dict) or model in reset_models:
@@ -136,10 +226,12 @@ def _events(path, state, stats):
                     stats.skipped += 1
                     continue
                 workspace = None if len(state.observed_workspaces) > 1 else state.workspace
+                key = f"shutdown:{model or ''}"
                 snapshots[model] = Row(
-                    state.source, state.session, f"shutdown:{model}", kind="session_total",
+                    state.source, state.session, key, kind="session_total",
                     timestamp=timestamp, workspace=workspace, model=model,
-                    input_basis="includes_cache", **values,
+                    input_basis="includes_cache", **values, origin=origin, position=line,
+                    watermarks=_watermarks(data),
                 )
     yield from snapshots.values()
 
@@ -153,43 +245,58 @@ def _table_columns(db, table):
     return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
 
 
-def _store_rows(db, stats):
+def _store_rows(db, origin, stats):
     columns = _table_columns(db, "assistant_usage_events")
-    if not {"id", "session_id"} <= columns:
+    if "session_id" not in columns:
         stats.skipped += 1
         return
     fields = ("model", "created_at", "input_tokens", "output_tokens",
-              "cache_read_tokens", "cache_write_tokens")
-    selected = [f"e.{field}" if field in columns else "NULL" for field in fields]
+              "cache_read_tokens", "cache_write_tokens", "api_call_id",
+              "service_request_id", "provider_call_id", "usage_id")
+    selected = [f"e.{field}" if field in columns else f"NULL AS {field}" for field in fields]
     select_cwd = {"id", "cwd"} <= _table_columns(db, "sessions")
-    selected.append("s.cwd" if select_cwd else "NULL")
-    sql = "SELECT e.id, e.session_id, " + ", ".join(selected) + " FROM assistant_usage_events e"
+    selected.append("s.cwd" if select_cwd else "NULL AS cwd")
+    # This is an identity inside one physical DB only. A nullable or absent
+    # application ID does not invalidate a measured row in a rowid table.
+    primary_key = "e.rowid"
+    try:
+        db.execute("SELECT e.rowid FROM assistant_usage_events e LIMIT 0")
+    except sqlite3.OperationalError:
+        if "id" not in columns:
+            stats.skipped += 1
+            return
+        primary_key = "e.id"  # WITHOUT ROWID tables with a declared ID.
+    sql = f"SELECT {primary_key} AS identity, e.session_id, " + ", ".join(selected) + " FROM assistant_usage_events e"
     if select_cwd:
         sql += " LEFT JOIN sessions s ON s.id = e.session_id"
-    for identity, session, model, timestamp, inp, out, read, write, cwd in db.execute(sql):
-        if not _text(session) or identity is None:
+    for record in db.execute(sql):
+        identity, session = record["identity"], record["session_id"]
+        if not _text(session) or not isinstance(identity, (int, str)):
             stats.skipped += 1
             continue
-        numbers = [count(value) for value in (inp, out, read, write)]
-        if all(value is None for value in numbers):
-            continue
         # SQLite CURRENT_TIMESTAMP is UTC and omits its offset.
-        stamp = _text(timestamp)
+        stamp = _text(record["created_at"])
         if stamp and len(stamp) >= 19 and stamp[10] == " ":
             rest = stamp[19:]
             if not rest or (rest.startswith(".") and rest[1:].isdigit()):
                 stamp = stamp.replace(" ", "T", 1) + "Z"
+        ids = tuple((namespace, record[column]) for column, namespace in (
+            ("service_request_id", "service_request"), ("provider_call_id", "provider_call"),
+            ("api_call_id", "api_call"), ("usage_id", "usage_id"),
+        ) if _text(record[column]))
         yield Row(
-            "copilot-cli", session, f"store:{identity}", timestamp=stamp,
-            workspace=_path(cwd), model=_text(model), input_basis="includes_cache",
-            input_tokens=numbers[0], output_tokens=numbers[1],
-            cache_read_tokens=numbers[2], cache_write_tokens=numbers[3],
+            "copilot-cli", session, "store:" + json.dumps([origin, identity]), timestamp=stamp,
+            workspace=_path(record["cwd"]), model=_text(record["model"]), input_basis="includes_cache",
+            input_tokens=count(record["input_tokens"]), output_tokens=count(record["output_tokens"]),
+            cache_read_tokens=count(record["cache_read_tokens"]),
+            cache_write_tokens=count(record["cache_write_tokens"]), origin=origin, call_ids=ids,
         )
 
 
 def _store(path, stats):
     by_session = defaultdict(list)
-    for row in read_snapshot(path, stats, lambda db: _store_rows(db, stats)):
+    origin = str(path.resolve())
+    for row in read_snapshot(path, stats, lambda db: _store_rows(db, origin, stats)):
         by_session[row.session].append(row)
     return by_session
 
@@ -207,6 +314,8 @@ def parse(root: Path, stats: Stats):
         db_dir = state_dir.parent if state_dir.name == "session-state" else root
         store = _store(db_dir / "session-store.db", stats)
 
+    workspace_evidence = defaultdict(set)
+    vscode_sessions = set()
     for path in files:
         meta = _metadata(path.with_name("workspace.yaml"), stats)
         source = "vscode-copilot" if meta.get("client_name") == "vscode-agent-host" else "copilot-cli"
@@ -219,14 +328,18 @@ def parse(root: Path, stats: Stats):
                 # directory. session.start overrides this fallback when present.
                 session = str(path.resolve())
         state = _Session(session, source, _path(meta.get("cwd")))
-        records = _events(path, state, stats)
-        for record in records:
-            if record.kind != "call" or record.session not in store:
-                yield record
-        # DB row IDs and message IDs are different namespaces. Emit just one
-        # call source per session; the measured session snapshot stays separate.
-        for row in store.pop(state.session, ()):
-            workspace = None if len(state.observed_workspaces) > 1 else (state.workspace or row.workspace)
-            yield replace(row, source=state.source, workspace=workspace)
-    for rows in store.values():
-        yield from rows
+        yield from _events(path, state, stats)
+        workspace_evidence[state.session].update(state.observed_workspaces or {state.workspace})
+        if state.source == "vscode-copilot":
+            vscode_sessions.add(state.session)
+    for session, rows in store.items():
+        workspaces = workspace_evidence.get(session, set())
+        for row in rows:
+            if not workspaces or workspaces == {None}:
+                workspace = row.workspace
+            elif len(workspaces) == 1:
+                workspace = next(iter(workspaces))
+            else:
+                workspace = None
+            source = "vscode-copilot" if session in vscode_sessions else row.source
+            yield replace(row, source=source, workspace=workspace)

@@ -1,4 +1,5 @@
 import sqlite3
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,6 +37,7 @@ class VSCodeOTelTests(unittest.TestCase):
             "gen_ai.request.model": "requested", "gen_ai.response.model": "used",
             "gen_ai.usage.input_tokens": "510", "gen_ai.usage.output_tokens": "0",
             "gen_ai.usage.cache_read.input_tokens": "500", "gen_ai.prompt": "do-not-export",
+            "gen_ai.response.id": "client-or-transport-id", "copilot_chat.server_request_id": "transport-id",
         })
         self.span("2", "t", "chat", {
             "gen_ai.usage.cache_creation.input_tokens": "0",
@@ -43,7 +45,10 @@ class VSCodeOTelTests(unittest.TestCase):
         }, ms=0)
         before = self.path.read_bytes()
         first, second = parse(self.path, Stats())
-        self.assertEqual((first.session, first.key, first.model), ("session", "otel:1", "used"))
+        self.assertEqual((first.session, first.model), ("session", "used"))
+        self.assertEqual(json.loads(first.key.removeprefix("otel:")), ["trace", "t", "1"])
+        self.assertEqual(first.origin, str(self.path.resolve()))
+        self.assertEqual(first.call_ids, ())
         self.assertEqual(first.timestamp, "2025-06-15T15:06:40.123Z")
         self.assertEqual((first.input_tokens, first.output_tokens, first.cache_read_tokens,
                           first.cache_write_tokens, first.input_basis), (510, 0, 500, None, "includes_cache"))

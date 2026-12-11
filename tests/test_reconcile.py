@@ -53,7 +53,10 @@ class AccountingTests(unittest.TestCase):
                            Row("vscode-copilot", key="store:1", **common),
                            Row("vscode-copilot", key="otel:span", **common),
                            Row("vscode-copilot", key="chat:q", kind="request_total", **common))
-        self.assertEqual([(r.source, r.key, r.input_tokens) for r in rows], [("vscode-copilot", "store:1", 13)])
+        self.assertEqual({(r.key, r.aggregation_status) for r in rows},
+                         {("store:1", "counted"), ("otel:span", "unresolved"), ("chat:q", "unresolved")})
+        self.assertTrue(all(r.source == "vscode-copilot" and r.input_tokens == 13 for r in rows))
+        self.assertEqual(self.stats.unresolved_details, 2)
 
     def test_missing_only_summary_preserved_and_later_copy_wins(self):
         unmeasured = Row("copilot-cli", "s1", "shutdown:A", kind="session_total")

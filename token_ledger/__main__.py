@@ -14,7 +14,7 @@ from .reconcile import select_rows
 
 
 SOURCES = {"vscode-copilot": vscode, "copilot-cli": copilot_cli, "codex": codex, "claude-code": claude}
-COLUMNS = ("timestamp", "source", "record_kind", "session_id", "workspace", "model", "input_basis", *METRICS)
+COLUMNS = ("timestamp", "source", "record_kind", "session_id", "workspace", "model", "input_basis", *METRICS, "aggregation_status")
 
 
 def _arguments():
@@ -82,7 +82,8 @@ def _write(target, rows):
                 identity = f"{r.source}\0{r.session}".encode("utf-8", errors="surrogatepass")
                 session_id = hashlib.sha256(identity).hexdigest()[:32]
                 writer.writerow((r.timestamp, r.source, r.kind, session_id, _text_cell(r.workspace),
-                                 _text_cell(r.model), r.input_basis, *(getattr(r, f) for f in METRICS)))
+                                 _text_cell(r.model), r.input_basis, *(getattr(r, f) for f in METRICS),
+                                 r.aggregation_status))
         os.replace(temp, target)
     finally:
         if temp is not None:
@@ -93,7 +94,8 @@ def _report(rows, stats):
     print(f"CSV に {len(rows)} 行出力しました。")
     groups = defaultdict(list)
     for row in rows:
-        groups[(row.source, row.input_basis)].append(row)
+        if row.aggregation_status == "counted":
+            groups[(row.source, row.input_basis)].append(row)
     for (source, basis), group in sorted(groups.items()):
         values = []
         for field, label in zip(METRICS, ("入力", "出力", "キャッシュ読込", "キャッシュ書込")):
@@ -103,6 +105,10 @@ def _report(rows, stats):
                 value += f"（記録あり {len(measured)}/{len(group)} 行）"
             values.append(f"{label} {value}")
         print(f"{source} ({basis})  " + "  ".join(values))
+    if stats.unresolved_details or stats.partial_totals:
+        print(f"警告：Copilot は部分集計です。重複を判定できない明細 {stats.unresolved_details} 件、"
+              f"照合できない累計 {stats.partial_totals} 件。小計には counted 行だけを使用しています。",
+              file=sys.stderr)
     if stats.skipped or stats.conflicting_records:
         print(f"読取時のスキップ {stats.skipped} 件（SQLite の未確定ログ {stats.busy_databases} 件を含む）、"
               f"重複間の値の矛盾 {stats.conflicting_records} 件。", file=sys.stderr)

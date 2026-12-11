@@ -1,5 +1,6 @@
 """Read measured chat spans from the VS Code Copilot Chat local SQLite exporter."""
 
+import json
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
@@ -81,7 +82,7 @@ def _session(attrs, trace_ids):
     return None
 
 
-def _rows(db, workspaces, stats):
+def _rows(db, workspaces, origin, stats):
     traces = _trace_sessions(db)
     placeholders = ", ".join("?" for _ in _FIELDS)
     # The allowlist is in the join. Even when a chat span contains captured
@@ -110,8 +111,12 @@ def _rows(db, workspaces, stats):
         basis = "includes_cache"
         if inp is not None and inp < sum(n for n in (read, write) if n is not None):
             basis = "unknown"
+        # An OpenTelemetry invocation is identified by trace + span. API,
+        # GitHub and Copilot service request IDs have distinct semantics from
+        # the extension's gen_ai.response.id and transport-specific server ID.
+        identity = ["trace", trace, span] if _text(trace) else ["database", origin, span]
         yield Row(
-            "vscode-copilot", session, "otel:" + span,
+            "vscode-copilot", session, "otel:" + json.dumps(identity), origin=origin,
             timestamp=_timestamp(start), workspace=workspace,
             model=_text(attrs.get(_RESPONSE)) or _text(attrs.get(_REQUEST)) or _text(response_model),
             input_tokens=inp, output_tokens=out, cache_read_tokens=read,
@@ -135,4 +140,5 @@ def parse(root: Path, stats: Stats):
     if path.is_symlink() or not path.is_file():
         return
     workspaces = _workspaces(user_dir, stats) if user_dir else {}
-    yield from read_snapshot(path, stats, lambda db: _rows(db, workspaces, stats))
+    origin = str(path.resolve())
+    yield from read_snapshot(path, stats, lambda db: _rows(db, workspaces, origin, stats))
