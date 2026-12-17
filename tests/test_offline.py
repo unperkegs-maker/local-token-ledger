@@ -182,6 +182,37 @@ class OfflineExportTest(unittest.TestCase):
             self.assertEqual(others["copilot-cli"]["record_kind"], "session_total")
             self.assertEqual(others["codex"]["record_kind"], "call")
 
+    def test_vscode_unlinked_latest_calls_leave_parent_fields_missing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            inputs = root / "User"
+            journal = inputs / "workspaceStorage/editor/chatSessions/session.jsonl"
+            jsonl(journal, [{"kind": 0, "v": {"sessionId": "session", "requests": [
+                {"requestId": "r1", "modelId": "copilot/test-model", "promptTokens": 127,
+                 "message": {"text": SECRETS[0]},
+                 "latestModelCall": {"serviceRequestId": "diagnostic-one", "outputTokens": 7,
+                                     "cacheWriteTokens": 0, "arguments": {"path": SECRETS[2]}}},
+                {"requestId": "r2", "result": {"response": SECRETS[1]},
+                 "modelTotals": [{"model": "copilot/test-model", "outputTokens": 23}],
+                 "latestModelCall": {"serviceRequestId": "diagnostic-two", "outputTokens": 13,
+                                     "cacheWriteTokens": 4}},
+            ]}}])
+            for view in ("auto", "details"):
+                with self.subTest(view=view):
+                    rows, stdout, stderr = self.export(
+                        root, inputs, ["--vscode-copilot", str(inputs), "--view", view])
+                    self.assertCountEqual(
+                        [(r["record_kind"], r["aggregation_status"], r["input_tokens"],
+                          r["output_tokens"], r["cache_write_tokens"]) for r in rows],
+                        [("call", "counted", "127", "", ""),
+                         ("request_total", "counted", "", "23", ""),
+                         ("call", "unresolved", "", "7", "0"),
+                         ("call", "unresolved", "", "13", "4")],
+                    )
+                    self.assertIn("出力 23", stdout)
+                    self.assertIn("キャッシュ書込 欠測", stdout)
+                    self.assertIn("部分集計", stderr)
+
     def test_receipts_replay_anonymous_calls_and_distinct_api_ids(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

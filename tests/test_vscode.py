@@ -146,6 +146,108 @@ class VSCodeChatTests(unittest.TestCase):
         self.assertTrue(all(row.call_ids == () for row in others))
         self.assertTrue(all(row.origin == str(path.resolve()) for row in [own, *others]))
 
+    def test_mixed_diagnostics_require_verified_parent_identity(self):
+        cases = [
+            ("missing", {}, {}),
+            ("ui-id-only", {}, {"serviceRequestId": "ui-id-only"}),
+            ("different-namespaces", {"serviceRequestId": "x"}, {"providerCallId": "x"}),
+            ("reused-completion-id", {"apiCallId": "x"}, {"apiCallId": "x"}),
+            ("contradiction", {"serviceRequestId": "x", "providerCallId": "a"},
+             {"serviceRequestId": "x", "providerCallId": "b"}),
+        ]
+        for name, parent_ids, latest_ids in cases:
+            with self.subTest(case=name):
+                request = {
+                    "requestId": name, "modelId": "parent", "promptTokens": 19,
+                    "result": {"metadata": {"cachedTokens": 0, **parent_ids}},
+                    "latestModelCall": {"outputTokens": 0, "cacheWriteTokens": 6, **latest_ids},
+                }
+                path = self.journal("ws", name, [{"kind": 2, "v": [request]}])
+                stats = Stats()
+                rows = select_rows(vscode.parse(path, stats), "auto", stats)
+                self.assertEqual(len(rows), 2)
+                parent, = [r for r in rows if r.aggregation_status == "counted"]
+                diagnostic, = [r for r in rows if r.aggregation_status == "unresolved"]
+                self.assertEqual((parent.input_tokens, parent.output_tokens, parent.cache_read_tokens,
+                                  parent.cache_write_tokens), (19, None, 0, None))
+                self.assertEqual((diagnostic.model, diagnostic.input_tokens, diagnostic.output_tokens,
+                                  diagnostic.cache_write_tokens), (None, None, 0, 6))
+                self.assertEqual(stats.unresolved_details, 1)
+
+    def test_matching_invocation_fills_only_missing_counters_in_legacy_json(self):
+        chat = self.root / "globalStorage" / "emptyWindowChatSessions"
+        chat.mkdir(parents=True)
+        path = chat / "s.json"
+        request = {"requestId": "ui", "promptTokens": 51, "result": {"usage": {
+            "providerCallId": "parent", "cacheWriteTokens": 0}},
+            "latestModelCall": {"providerCallId": "parent", "outputTokens": 8,
+                                "cacheWriteTokens": 9, "inputTokens": 42, "cacheReadTokens": 0}}
+        path.write_text(json.dumps({"sessionId": "s", "requests": [request]}), encoding="utf-8")
+        row, = select_rows(vscode.parse(path, self.stats), "details", self.stats)
+        self.assertEqual((row.input_tokens, row.output_tokens, row.cache_read_tokens,
+                          row.cache_write_tokens, row.aggregation_status), (51, 8, 0, 0, "counted"))
+        self.assertEqual(self.stats.unresolved_details, 0)
+
+    def test_independent_call_survives_journal_patches_and_receipt_dedup(self):
+        request = {"requestId": "ui", "modelId": "parent", "serviceRequestId": "p", "promptTokens": 31}
+        path = self.journal("ws", "s", [
+            {"kind": 2, "v": [request]},
+            {"kind": 1, "k": ["requests", 0, "latestModelCall"],
+             "v": {"serviceRequestId": "p", "outputTokens": 17}},
+            {"kind": 1, "k": ["requests", 0, "latestModelCall", "serviceRequestId"], "v": "child"},
+            {"kind": 1, "k": ["requests", 0, "latestModelCall", "cacheWriteTokens"], "v": 0},
+        ])
+        receipt = Row("copilot-cli", "s", "usage:1", call_ids=(("service_request", "child"),),
+                      input_tokens=5, output_tokens=17, model="child")
+        for extra in ([], [receipt]):
+            with self.subTest(with_receipt=bool(extra)):
+                rows = select_rows([*vscode.parse(path, self.stats), *extra], "auto", self.stats)
+                self.assertEqual(len(rows), 2)
+                self.assertTrue(all(r.aggregation_status == "counted" for r in rows))
+                parent, = [r for r in rows if r.model == "parent"]
+                other, = [r for r in rows if r.model != "parent"]
+                self.assertEqual((parent.input_tokens, parent.output_tokens, parent.cache_write_tokens),
+                                 (31, None, None))
+                self.assertEqual((other.output_tokens, other.cache_write_tokens), (17, 0))
+                self.assertEqual(other.input_tokens, 5 if extra else None)
+
+    def test_turn_output_can_include_a_different_model_call(self):
+        path = self.journal("ws", "s", [{"kind": 2, "v": [{
+            "requestId": "ui", "promptTokens": 31, "completionTokens": 21,
+            "serviceRequestId": "parent",
+            "latestModelCall": {"serviceRequestId": "child", "outputTokens": 7, "cacheWriteTokens": 5},
+        }]}])
+        rows = select_rows(vscode.parse(path, self.stats), "auto", self.stats)
+        self.assertCountEqual(
+            [(r.aggregation_status, r.kind, r.input_tokens, r.output_tokens, r.cache_write_tokens) for r in rows],
+            [("counted", "request_total", None, 21, None), ("counted", "call", 31, None, None),
+             ("unresolved", "call", None, 7, 5)],
+        )
+
+    def test_same_call_diagnostic_and_receipt_do_not_reintroduce_turn_output(self):
+        request = {"requestId": "ui", "promptTokens": 31, "completionTokens": 21,
+                   "serviceRequestId": "p", "latestModelCall": {
+                       "serviceRequestId": "p", "outputTokens": 7, "cacheWriteTokens": 5}}
+        path = self.journal("ws", "s", [{"kind": 2, "v": [request]}])
+        rows = list(vscode.parse(path, self.stats))
+        call, = [r for r in rows if r.kind == "call"]
+        self.assertEqual((call.output_tokens, call.cache_write_tokens), (None, 5))
+        receipt = Row("copilot-cli", "s", "usage:1", call_ids=(("service_request", "p"),),
+                      output_tokens=7, input_tokens=31, cache_write_tokens=5)
+        selected = select_rows([*rows, receipt], "auto", self.stats)
+        self.assertEqual([r.output_tokens for r in selected if r.aggregation_status == "counted"], [7])
+        self.assertTrue(any(r.output_tokens == 21 and r.aggregation_status == "unresolved" for r in selected))
+
+    def test_duplicate_snapshots_cannot_fill_missing_with_conflicting_diagnostics(self):
+        paths = []
+        for folder, value in (("one", 13), ("two", 15)):
+            request = {"requestId": "ui", "promptTokens": 61, "serviceRequestId": "same",
+                       "latestModelCall": {"serviceRequestId": "same", "outputTokens": value}}
+            paths.append(self.journal(folder, "s", [{"kind": 2, "v": [request]}], uri="file:///work"))
+        row, = select_rows(vscode.parse_many(paths, self.stats), "auto", self.stats)
+        self.assertEqual((row.input_tokens, row.output_tokens), (61, None))
+        self.assertEqual(self.stats.conflicting_records, 1)
+
     def test_idless_requests_do_not_match_by_index_in_different_files(self):
         paths = [self.journal(folder, "shared", [{"kind": 2, "v": [{"promptTokens": 1}]}])
                  for folder in ("left", "right")]
