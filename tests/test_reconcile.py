@@ -34,9 +34,12 @@ class AccountingTests(unittest.TestCase):
         total = Row("copilot-cli", "s", "shutdown:A", kind="session_total", model="A",
                     input_tokens=200, output_tokens=17, cache_read_tokens=0)
         rows = self.select(call, other, total)
-        self.assertEqual([(r.kind, r.input_tokens, r.output_tokens, r.cache_read_tokens) for r in rows],
-                         [("call", None, 17, None), ("call", None, 23, None),
-                          ("session_total", 200, None, 0)])
+        self.assertEqual([(r.kind, r.input_tokens, r.output_tokens, r.cache_read_tokens,
+                           r.aggregation_status) for r in rows],
+                         [("call", None, 17, None, "counted"), ("call", None, 23, None, "counted"),
+                          ("session_total", 200, None, 0, "counted"),
+                          ("session_total", None, 17, None, "unresolved")])
+        self.assertEqual(self.stats.partial_totals, 1)
         self.assertEqual([r.output_tokens for r in self.select(call, other, total, view="sessions")], [17])
         self.assertEqual([r.output_tokens for r in self.select(call, other, total, view="details")], [17, 23])
 

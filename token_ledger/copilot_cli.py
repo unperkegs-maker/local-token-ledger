@@ -103,7 +103,8 @@ def _receipt(usage, event, state, origin, line):
     return Row(
         state.source, source_session or state.session, "usage:" + json.dumps(identity),
         timestamp=_text(event.get("timestamp")), workspace=workspace,
-        model=_text(usage.get("model")), input_basis="includes_cache", **_usage(usage),
+        model=_text(usage.get("model")), response_model=_text(usage.get("responseModel")),
+        input_basis="includes_cache", **_usage(usage),
         call_ids=tuple(ids), origin=origin, position=line,
         journal_session=state.session if source_session and source_session != state.session else "",
     )

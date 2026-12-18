@@ -35,6 +35,9 @@ class Row:
     position: int | None = None
     watermarks: tuple[tuple[str, int], ...] = ()
     aggregation_status: str = "counted"
+    # A Copilot receipt can name the served model separately from the
+    # requested model. Keep it local to this call and out of the CSV.
+    response_model: str | None = None
 
 
 @dataclass

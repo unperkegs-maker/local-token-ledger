@@ -283,11 +283,12 @@ class OfflineExportTest(unittest.TestCase):
                 with db:
                     db.execute("""CREATE TABLE assistant_usage_events (
                         id TEXT, session_id TEXT, model TEXT, created_at TEXT,
-                        input_tokens INTEGER, output_tokens INTEGER, private_text TEXT)""")
+                        input_tokens INTEGER, output_tokens INTEGER, private_text TEXT, api_call_id TEXT)""")
                     # This DB's local row ID has no relationship to the journal's apiCallId.
-                    db.executemany("INSERT INTO assistant_usage_events VALUES (?, ?, ?, ?, ?, ?, ?)", [
-                        ("db-row-1", "ambiguous", "model-a", STAMP, 700, 8, SECRETS[1]),
-                        ("db-row-2", "ambiguous", "model-b", STAMP, None, 3, SECRETS[1]),
+                    db.executemany("INSERT INTO assistant_usage_events VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+                        ("db-row-1", "ambiguous", "model-a", STAMP, 700, 8, SECRETS[1], None),
+                        ("db-row-2", "ambiguous", "model-b", STAMP, 101, 8, SECRETS[1], None),
+                        ("db-row-3", "ambiguous", "model-b", STAMP, None, 3, SECRETS[1], "api-b"),
                     ])
             finally:
                 db.close()
@@ -300,10 +301,43 @@ class OfflineExportTest(unittest.TestCase):
                         [(r["model"], r["input_tokens"], r["output_tokens"], r["aggregation_status"])
                          for r in rows],
                         [("model-a", "101", "8", "counted"), ("model-a", "700", "8", "unresolved"),
+                         ("model-b", "101", "8", "unresolved"),
                          ("model-b", "", "3", "counted")],
                     )
                     self.assertIn("入力 101", stdout)
+                    self.assertIn("出力 11", stdout)
                     self.assertNotIn("入力 801", stdout)
+
+    def test_response_model_shutdown_counts_only_disjoint_usage(self):
+        call = receipt({"model": "requested-model", "responseModel": "served-model",
+                        "apiCallId": "call-1", "inputTokens": 120})
+        for case, total_input, resumed, expected_status, expected_sum in [
+            ("same call", 120, False, None, 120),
+            ("unexplained total", 150, False, "unresolved", 120),
+            ("new call after shutdown", 17, True, "counted", 137),
+        ]:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                inputs = root / "logs"
+                shutdown = {"type": "session.shutdown", "timestamp": STAMP, "data": {
+                    "modelMetrics": {"served-model": {"usage": {"inputTokens": total_input}}},
+                }}
+                if resumed:
+                    events = [shutdown, {"type": "session.resume", "timestamp": STAMP, "data": {}},
+                              {**call, "timestamp": "2026-10-01T02:00:00Z"}]
+                else:
+                    events = [call, shutdown]
+                jsonl(inputs / "routed/events.jsonl", [start_session("routed"), *events])
+                rows, stdout, stderr = self.export(root, inputs, ["--copilot-cli", str(inputs)])
+
+                expected = [("call", "requested-model", "120", "counted")]
+                if expected_status:
+                    expected.append(("session_total", "served-model", str(total_input), expected_status))
+                self.assertCountEqual(
+                    [(r["record_kind"], r["model"], r["input_tokens"], r["aggregation_status"])
+                     for r in rows], expected)
+                self.assertRegex(stdout, rf"入力 {expected_sum}(?![\d,])")
+                self.assertEqual("部分集計" in stderr, expected_status == "unresolved")
 
 
 if __name__ == "__main__":

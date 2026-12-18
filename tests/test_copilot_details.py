@@ -35,12 +35,33 @@ class CopilotCallIdentityTests(unittest.TestCase):
                          {"usage:1": "counted", "chat:1": "unresolved"})
         self.assertEqual(self.stats.unresolved_details, 1)
 
-    def test_explicit_message_model_can_prove_calls_distinct_but_selected_model_cannot(self):
+    def test_response_model_is_compatible_with_store_but_does_not_identify_a_call(self):
+        ids = (("api_call", "a"),)
+        receipt = call("usage:a", ids, model="requested", response_model="served", input_tokens=120)
+        store = call("store:1", ids, model="served", input_tokens=120, output_tokens=4)
+        merged, = self.read(receipt, store)
+        self.assertEqual((merged.model, merged.response_model, merged.input_tokens, merged.output_tokens),
+                         ("requested", "served", 120, 4))
+        ambiguous = replace(store, call_ids=())
+        self.assertEqual(self.read(receipt, ambiguous),
+                         [replace(ambiguous, aggregation_status="unresolved"), receipt])
+        other = replace(store, call_ids=(("api_call", "b"),))
+        self.assertEqual(self.read(receipt, other), [other, receipt])
+
+    def test_response_model_survives_deduplication_of_partial_receipts(self):
+        first = call("usage:a", (("usage_id", "1"),), model="requested", input_tokens=120)
+        richer = replace(first, key="usage:b", response_model="served")
+        merged, = self.read(first, richer)
+        self.assertEqual((merged.model, merged.response_model), ("requested", "served"))
+        self.assertEqual(self.stats.conflicting_records, 0)
+
+    def test_explicit_and_selected_message_names_alone_do_not_prove_independence(self):
         receipt = call("usage:1", input_tokens=12, model="model-a")
-        message = call("message:x", output_tokens=2, model="model-b", reported_message_model=True)
-        self.assertEqual([r.aggregation_status for r in self.read(receipt, message)], ["counted", "counted"])
-        rows = self.read(receipt, replace(message, reported_message_model=False))
-        self.assertEqual(len([r for r in rows if r.aggregation_status == "unresolved"]), 1)
+        for reported in (True, False):
+            message = call("message:x", output_tokens=2, model="model-b", reported_message_model=reported)
+            self.assertEqual(self.read(receipt, message),
+                             [replace(message, aggregation_status="unresolved"), receipt])
+            self.assertEqual(self.stats.unresolved_details, 1)
 
     def test_ambiguous_shared_api_id_cannot_bridge_separate_receipts(self):
         a = call("usage:1", (("api_call", "shared"), ("service_request", "first")), input_tokens=5)

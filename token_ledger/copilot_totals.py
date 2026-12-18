@@ -3,7 +3,7 @@ import json
 from collections import defaultdict
 from dataclasses import replace
 
-from .copilot_details import distinct_models, model_name
+from .copilot_details import model_name, reported_models
 from .core import METRICS, Row, Stats, utc_time
 
 
@@ -130,28 +130,78 @@ def _covers(parent: Row, child: Row, field: str, sources) -> bool:
 def _model_partitions(totals):
     # Different explicit modelMetrics buckets in one shutdown are independent
     # even if a display-name normalizer strips the distinguishing date suffix.
-    events = defaultdict(set)
+    events = defaultdict(dict)
     for row in totals:
         if row.origin and row.position is not None and model_name(row.model):
-            events[(row.session, row.origin, row.position)].add(row.model)
-    partitions = defaultdict(set)
-    for (session, _, _), names in events.items():
-        if len(names) > 1:
-            for name in names:
-                partitions[(session, name)].update(names - {name})
-    return partitions
+            events[(row.session, row.origin, row.position)][row.model] = row
+    return events
 
 
-def _distinct_scopes(a, b, partitions):
-    if distinct_models(a, b):
-        return True
-    native = {"store", "usage", "shutdown"}
-    return (a.session == b.session and a.key.partition(":")[0] in native and b.key.partition(":")[0] in native
-            and b.model in partitions.get((a.session, a.model), ()))
+def _matching_bucket(call: Row, buckets) -> Row | None:
+    """A single call can explain at most one bucket in a snapshot."""
+    matches = set()
+    for name in (call.model, call.response_model):
+        # Prefer exact keys within this particular snapshot. Normalization
+        # alone can collapse two explicitly different dated model names.
+        if name in buckets:
+            matches.add(name)
+        elif normalized := model_name(name):
+            matches.update(b for b in buckets if model_name(b) == normalized)
+    return buckets[matches.pop()] if len(matches) == 1 else None
+
+
+def _call_scope(calls, total, copies, partitions):
+    """Keep possible overlaps, marking calls with known time and attribution."""
+    buckets = partitions.get((total.session, total.origin, total.position), {total.model: total})
+    siblings = defaultdict(list)
+    for call in calls:
+        included = _scope_time(call, copies)
+        if included is False:
+            continue
+        bucket = _matching_bucket(call, buckets) if model_name(total.model) else None
+        if included and bucket and bucket.model != total.model and reported_models(call):
+            siblings[bucket].append(call)
+        else:
+            yield call, bool(included and bucket and bucket.model == total.model)
+
+    # Disjointness needs a separate bucket in this event. If it cannot
+    # contain all the calls attributed to it, their scope remains uncertain.
+    for sibling, group in siblings.items():
+        for field in METRICS:
+            target = getattr(sibling, field)
+            if target is None:
+                continue
+            observed = sum(getattr(call, field) for call in group
+                           if getattr(call, field) is not None and _input_comparable(call, sibling, field))
+            if observed > target:
+                for call in group:
+                    yield call, False
+                break
+
+
+def _project_total(row, covered, uncertain, stats):
+    """Omit covered cells and keep disputed amounts outside the subtotal."""
+    blocked = uncertain | covered
+    if not blocked:
+        yield row
+        return
+    kept = replace(row, **{f: None for f in blocked})
+    if any(getattr(kept, f) is not None for f in METRICS):
+        yield kept
+    if uncertain:
+        stats.partial_totals += 1
+        yield replace(row, aggregation_status="unresolved",
+                      **{f: None for f in METRICS if f not in uncertain})
 
 
 def _disjoint_totals(totals: list[Row], sources, partitions, stats: Stats) -> list[Row]:
     """Compare forwarded snapshots only where their source-session scopes intersect."""
+    # Distinct cumulative buckets must have been reported together. A later
+    # checkpoint may use the served name for a previously requested model.
+    siblings = defaultdict(set)
+    for (session, _, _), buckets in partitions.items():
+        for name in buckets:
+            siblings[(session, name)].update(buckets.keys() - {name})
     in_domain = defaultdict(set)
     uncertain = defaultdict(set)
     covered = defaultdict(set)
@@ -162,7 +212,7 @@ def _disjoint_totals(totals: list[Row], sources, partitions, stats: Stats) -> li
         previous = {j for domain in domains for j in in_domain[domain]}
         for j in previous:
             other = totals[j]
-            if _distinct_scopes(row, other, partitions):
+            if row.session == other.session and other.model in siblings[(row.session, row.model)]:
                 continue
             for f in METRICS:
                 if getattr(row, f) is None or getattr(other, f) is None:
@@ -176,9 +226,8 @@ def _disjoint_totals(totals: list[Row], sources, partitions, stats: Stats) -> li
                     elif model_name(row.model) and not model_name(other.model):
                         uncertain[j].add(f)
                     else:
-                        # Two similar model names from different snapshots
-                        # may denote the same bucket. Their spelling alone
-                        # establishes neither identity nor disjointness.
+                        # Two names from different snapshots may denote
+                        # the same bucket.
                         uncertain[idx].add(f)
                         uncertain[j].add(f)
                 elif _covers(other, row, f, sources):
@@ -192,17 +241,7 @@ def _disjoint_totals(totals: list[Row], sources, partitions, stats: Stats) -> li
             in_domain[domain].add(idx)
     result = []
     for i, row in enumerate(totals):
-        blocked = uncertain[i] | covered[i]
-        if not blocked:
-            result.append(row)
-            continue
-        kept = replace(row, **{f: None for f in blocked})
-        if any(getattr(kept, f) is not None for f in METRICS):
-            result.append(kept)
-        if uncertain[i]:
-            stats.partial_totals += 1
-            result.append(replace(row, aggregation_status="unresolved",
-                                  **{f: None for f in METRICS if f not in uncertain[i]}))
+        result.extend(_project_total(row, covered[i], uncertain[i], stats))
     return result
 
 
@@ -227,39 +266,26 @@ def with_session_totals(details: list[Row], totals: list[Row], stats: Stats, jou
         if total.aggregation_status != "counted" or all(getattr(total, f) is None for f in METRICS):
             supplements.append(total)
             continue
-        scope = []
         indices = {i for sid in _domains(total, sources) for i in call_indices[sid]}
-        for i in indices:
-            call = details[i]
-            if _distinct_scopes(call, total, partitions):
-                continue
-            included = _scope_time(call, copies)
-            if included is not False:
-                scope.append((call, included))
+        scope = list(_call_scope((details[i] for i in indices), total, copies, partitions))
 
-        values, partial = {}, False
+        covered, uncertain = set(), set()
         for metric in METRICS:
             target = getattr(total, metric)
             if target is None:
                 continue
             if not model_name(total.model) and metric in named[total.session]:
-                values[metric] = None
-                partial = True
+                uncertain.add(metric)
                 continue
-            observations = [(call, included) for call, included in scope if getattr(call, metric) is not None]
+            observations = [(call, known) for call, known in scope if getattr(call, metric) is not None]
             if not observations:
                 continue
-            values[metric] = None
             # Without a definite cutoff, attribution, and compatible units,
             # equal numbers alone cannot establish full coverage by the calls.
-            matches = all(included is True and model_name(total.model)
-                          and model_name(call.model) == model_name(total.model)
-                          and _input_comparable(call, total, metric) for call, included in observations)
-            if not matches or sum(getattr(call, metric) for call, _ in observations) != target:
-                partial = True
-        if partial:
-            stats.partial_totals += 1
-        supplement = replace(total, **values)
-        if any(getattr(supplement, f) is not None for f in METRICS):
-            supplements.append(supplement)
+            matches = all(known and _input_comparable(call, total, metric) for call, known in observations)
+            if matches and sum(getattr(call, metric) for call, _ in observations) == target:
+                covered.add(metric)
+            else:
+                uncertain.add(metric)
+        supplements.extend(_project_total(total, covered, uncertain, stats))
     return [*details, *_disjoint_totals(supplements, sources, partitions, stats)]

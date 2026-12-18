@@ -67,8 +67,8 @@ def _linked_groups(rows):
                         ambiguous = True
                         break
                     seen_streams.update(streams)
-                known_models = {reported_model(r) for r in combined} - {None}
-                if ambiguous or len(known_models) > 1:
+                models = [names for r in combined if (names := reported_models(r))]
+                if ambiguous or (models and not set.intersection(*models)):
                     continue
             first, *rest = group_ids
             groups[first] = combined
@@ -95,10 +95,10 @@ def _coalesce(members, stats):
         elif field == "workspace" and len(observed) > 1:
             changes[field] = None
     conflict = False
-    for field in ("model", *METRICS):
+    for field in ("model", "response_model", *METRICS):
         # Model attribution belongs to the primary record; a selected model
         # from a lower-priority UI record cannot identify the receipt's model.
-        sources = primary if field == "model" else ranked
+        sources = ranked if field in METRICS else primary
         measured = [r for r in sources if getattr(r, field) is not None]
         if not measured:
             continue
@@ -128,17 +128,12 @@ def model_name(model):
     return name.replace(".", "-")
 
 
-def reported_model(row):
-    # An explicitly reported CLI model can distinguish calls. A selected
-    # model carried across events, UI label or trace request model cannot.
+def reported_models(row):
+    # Selected models carried across events and UI labels are not evidence
+    # of which model handled a particular call.
     if _family(row) in {"usage", "store", "shutdown"} or row.reported_message_model:
-        return model_name(row.model)
-    return None
-
-
-def distinct_models(one, other):
-    left, right = reported_model(one), reported_model(other)
-    return left is not None and right is not None and left != right
+        return {name for raw in (row.model, row.response_model) if (name := model_name(raw))}
+    return set()
 
 
 def _streams(members):
@@ -164,9 +159,9 @@ def _distinct(one, other):
         return True
     if equal:
         return False
-    if one.streams & other.streams:
-        return True
-    return distinct_models(one.row, other.row)
+    # A request and its response can have different model names. Only
+    # separate records within one stream establish independence without IDs.
+    return bool(one.streams & other.streams)
 
 
 def _related_sessions(rows):
